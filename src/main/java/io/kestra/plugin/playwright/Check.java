@@ -272,8 +272,10 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             snapshots, screenshots, and page content, so they may expose credentials and personal
             data. Use `OFF` for sensitive pages and limit access to stored traces.
             For runs containing `FILL` or `PRESS`, `ON_FAILURE` is skipped with a warning because
-            traces can expose entered values. Set `ALWAYS` to opt in explicitly for those runs; the
-            trace is then stored on success and on failure.
+            traces can expose entered values. The same applies when the `proxy` has credentials,
+            because the trace stores the proxy username and password. Set `ALWAYS` to opt in
+            explicitly for those runs; the trace is then stored on success and on failure, and
+            exposes the entered values or the proxy username and password.
             """
     )
     @NotNull
