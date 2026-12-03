@@ -1,6 +1,7 @@
 package io.kestra.plugin.playwright;
 
 import io.kestra.core.exceptions.KilledException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.flows.Flow;
 import io.kestra.core.models.property.Property;
@@ -16,6 +17,7 @@ import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -45,6 +47,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CheckTest {
     private static final String IMAGE = "mcr.microsoft.com/playwright:v1.63.0-noble";
 
+    private static final String PROXY_USER = "proxy-user";
+    private static final String PROXY_PASSWORD = "proxy-s3cr3t-pass";
+    private static final String PROXY_AUTHORIZATION = "Basic " +
+        Base64.getEncoder().encodeToString((PROXY_USER + ":" + PROXY_PASSWORD).getBytes(StandardCharsets.UTF_8));
+    private static final String PROXY_SCRIPT = "require('http').createServer((request, response) => {" +
+        "if (request.headers['proxy-authorization'] !== '" + PROXY_AUTHORIZATION + "') {" +
+        "response.writeHead(407, {'Proxy-Authenticate': 'Basic realm=test', 'Content-Type': 'text/html'});" +
+        "response.end('<title>Proxy auth required</title>');return;}" +
+        "console.log('PROXY_AUTHENTICATED ' + request.url);" +
+        "response.writeHead(200, {'Content-Type': 'text/html'});" +
+        "response.end('<title>Proxied</title><h1>Via proxy</h1>');" +
+        "}).listen(3002, '0.0.0.0')";
+
     @Container
     static final GenericContainer<?> PLAYWRIGHT = new GenericContainer<>(
         new ImageFromDockerfile("kestra-playwright-test:" + Check.PLAYWRIGHT_VERSION, false)
@@ -54,13 +69,14 @@ class CheckTest {
                     "--no-audit --no-fund playwright@" + Check.PLAYWRIGHT_VERSION)
                 .build())
     )
-        .withExposedPorts(3000, 3001)
+        .withExposedPorts(3000, 3001, 3002)
         .withCommand(
             "sh", "-c",
             "node -e \"require('http').createServer((request, response) => {" +
                 "response.writeHead(200, {'Content-Type': 'text/html'});" +
                 "response.end('<title>Relative page</title><h1>Loaded</h1>');" +
                 "}).listen(3001, '0.0.0.0')\" & " +
+                "node -e \"" + PROXY_SCRIPT + "\" & " +
                 "exec node /opt/playwright-server/node_modules/playwright/cli.js run-server --port 3000 --host 0.0.0.0"
         )
         .waitingFor(Wait.forLogMessage(".*Listening on ws://.*\\n", 1))
@@ -485,6 +501,59 @@ class CheckTest {
             Thread.sleep(10);
         }
         throw new AssertionError("Playwright did not connect before the cancellation deadline");
+    }
+
+    @Test
+    void shouldReachPageThroughAuthenticatedProxy() throws Exception {
+        var task = proxiedTask(PROXY_PASSWORD, Check.TraceMode.OFF);
+
+        task.run(runContextFactory.of());
+
+        assertThat(PLAYWRIGHT.getLogs(), containsString("PROXY_AUTHENTICATED http://proxied.test/"));
+    }
+
+    @Test
+    void shouldFailThroughProxyWithWrongCredentialsWithoutExposingPassword() {
+        var wrongPassword = "wrong-s3cr3t-pass";
+        var task = proxiedTask(wrongPassword, Check.TraceMode.OFF);
+
+        var exception = assertThrows(IllegalStateException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(exception.getMessage(), containsString("[ASSERT_TITLE] failed"));
+        assertThat(exception.getMessage(), not(containsString(wrongPassword)));
+        assertThat(exception.getMessage(), not(containsString(PROXY_PASSWORD)));
+        assertThat(task.toString(), not(containsString(wrongPassword)));
+    }
+
+    @Test
+    void shouldSkipFailureTraceWhenProxyHasCredentials() {
+        var task = proxiedTask("wrong-s3cr3t-pass", Check.TraceMode.ON_FAILURE);
+
+        var exception = assertThrows(IllegalStateException.class, () -> task.run(runContextFactory.of()));
+
+        assertThat(exception.getMessage(), containsString("trace: unavailable (skipped for runs with proxy credentials"));
+    }
+
+    private Check proxiedTask(String password, Check.TraceMode traceMode) {
+        return Check.builder()
+            .id("proxied-" + UUID.randomUUID())
+            .type(Check.class.getName())
+            .serverUrl(Property.ofValue(serverUrl()))
+            .proxy(ProxyConfiguration.builder()
+                .type(Property.ofValue(Proxy.Type.HTTP))
+                .address(Property.ofValue("127.0.0.1"))
+                .port(Property.ofValue(3002))
+                .username(Property.ofValue(PROXY_USER))
+                .password(Property.ofValue(password))
+                .build())
+            .actions(Property.ofValue(List.of(
+                action(Check.ActionType.NAVIGATE).url("http://proxied.test/").build(),
+                action(Check.ActionType.ASSERT_TITLE).title("Proxied").build()
+            )))
+            .trace(Property.ofValue(traceMode))
+            .failureScreenshot(Property.ofValue(false))
+            .actionTimeout(Property.ofValue(Duration.ofSeconds(10)))
+            .build();
     }
 
     private Check task(Property<List<Check.Action>> actions, Check.TraceMode traceMode) {
