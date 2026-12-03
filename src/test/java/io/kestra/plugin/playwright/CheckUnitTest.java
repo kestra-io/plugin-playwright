@@ -226,23 +226,32 @@ class CheckUnitTest {
     }
 
     @Test
-    void shouldDefaultOmittedProxyTypeToDirectAndRejectItWithAnAddress() {
-        var configuration = ProxyConfiguration.builder()
-            .address(Property.ofValue("proxy.example.com"))
-            .port(Property.ofValue(3128))
-            .build();
-
-        assertThat(configuration.getType().toString(), containsString("DIRECT"));
-        assertThrows(IllegalArgumentException.class,
-            () -> Check.playwrightProxy(Type.DIRECT, "proxy.example.com", 3128, null, null));
-    }
-
-    @Test
     void shouldBracketIpv6ProxyAddress() {
         assertThat(Check.playwrightProxy(Type.HTTP, "2001:db8::1", 8080, null, null).orElseThrow().server,
             is("http://[2001:db8::1]:8080"));
         assertThat(Check.playwrightProxy(Type.HTTP, "[2001:db8::1]", 8080, null, null).orElseThrow().server,
             is("http://[2001:db8::1]:8080"));
+    }
+
+    @Test
+    void shouldRejectMalformedIpv6ProxyAddresses() {
+        for (var address : List.of("1.2.3.4:80:", "[]", "[1.2.3.4]", "fe80::1%eth0", "[fe80::1%eth0]", "::g")) {
+            assertThrows(IllegalArgumentException.class,
+                () -> Check.playwrightProxy(Type.HTTP, address, 8080, null, null), address);
+        }
+        var zone = assertThrows(IllegalArgumentException.class,
+            () -> Check.playwrightProxy(Type.HTTP, "fe80::1%eth0", 8080, null, null));
+        assertThat(zone.getMessage(), containsString("zone id"));
+    }
+
+    @Test
+    void shouldReportEveryTraceRiskWhenSeveralApply() {
+        assertThat(Check.traceRisks(false, false).isEmpty(), is(true));
+        assertThat(Check.skippedReason(Check.traceRisks(true, false)), is("FILL or PRESS runs"));
+        assertThat(Check.skippedReason(Check.traceRisks(false, true)), is("runs with proxy credentials"));
+        assertThat(Check.skippedReason(Check.traceRisks(true, true)),
+            is("FILL or PRESS runs and runs with proxy credentials"));
+        assertThat(Check.traceRisks(true, true).size(), is(2));
     }
 
     @Test

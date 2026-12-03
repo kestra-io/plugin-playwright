@@ -34,11 +34,14 @@ import lombok.ToString;
 import lombok.experimental.SuperBuilder;
 import org.slf4j.Logger;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.Proxy.Type;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -47,6 +50,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;
 
@@ -328,15 +332,15 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         validateActions(rActions, rBaseUrl);
         // Playwright writes the context options, proxy credentials included, into every trace.
         var proxyCredentials = rProxy.map(rawProxy -> rawProxy.username != null).orElse(false);
-        var traceReason = sensitiveInput ? "FILL or PRESS runs" : proxyCredentials ? "runs with proxy credentials" : null;
-        var traceCause = sensitiveInput ? "its actions contain FILL or PRESS" : "the proxy has credentials";
-        var suppressTrace = rTrace == TraceMode.ON_FAILURE && traceReason != null;
+        var traceRisks = traceRisks(sensitiveInput, proxyCredentials);
+        var suppressTrace = rTrace == TraceMode.ON_FAILURE && !traceRisks.isEmpty();
         if (suppressTrace) {
-            runContext.logger().warn("Playwright tracing is disabled for this run because {}; set trace to ALWAYS to opt in", traceCause);
-        } else if (rTrace == TraceMode.ALWAYS && sensitiveInput) {
-            runContext.logger().warn("Playwright tracing is enabled with FILL or PRESS actions; the stored trace may expose entered values");
-        } else if (rTrace == TraceMode.ALWAYS && proxyCredentials) {
-            runContext.logger().warn("Playwright tracing is enabled with proxy credentials; the stored trace exposes the proxy username and password");
+            runContext.logger().warn(
+                "Playwright tracing is disabled for this run because {}; set trace to ALWAYS to opt in",
+                traceRisks.stream().map(TraceRisk::cause).collect(Collectors.joining(" and "))
+            );
+        } else if (rTrace == TraceMode.ALWAYS) {
+            traceRisks.forEach(risk -> runContext.logger().warn(risk.alwaysWarning()));
         }
 
         var screenshots = new LinkedHashMap<String, URI>();
@@ -395,7 +399,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
                     var artifacts = captureFailureArtifacts(page, traceRecorder, runContext, index, rFailureScreenshot);
                     checkKilled();
                     checkStopped();
-                    throw actionFailure(index, action, page, e, artifacts, rIncludeActualValue, suppressTrace ? traceReason : null);
+                    throw actionFailure(index, action, page, e, artifacts, rIncludeActualValue, suppressTrace ? skippedReason(traceRisks) : null);
                 }
             }
 
@@ -667,6 +671,56 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         }
     }
 
+    static List<TraceRisk> traceRisks(boolean sensitiveInput, boolean proxyCredentials) {
+        var risks = new ArrayList<TraceRisk>();
+        if (sensitiveInput) {
+            risks.add(TraceRisk.ENTERED_VALUES);
+        }
+        if (proxyCredentials) {
+            risks.add(TraceRisk.PROXY_CREDENTIALS);
+        }
+        return List.copyOf(risks);
+    }
+
+    static String skippedReason(List<TraceRisk> risks) {
+        return risks.stream().map(TraceRisk::skipReason).collect(Collectors.joining(" and "));
+    }
+
+    enum TraceRisk {
+        ENTERED_VALUES(
+            "FILL or PRESS runs",
+            "its actions contain FILL or PRESS",
+            "Playwright tracing is enabled with FILL or PRESS actions; the stored trace may expose entered values"
+        ),
+        PROXY_CREDENTIALS(
+            "runs with proxy credentials",
+            "the proxy has credentials",
+            "Playwright tracing is enabled with proxy credentials; the stored trace exposes the proxy username and password"
+        );
+
+        private final String skipReason;
+        private final String cause;
+        private final String alwaysWarning;
+
+        TraceRisk(String skipReason, String cause, String alwaysWarning) {
+            this.skipReason = skipReason;
+            this.cause = cause;
+            this.alwaysWarning = alwaysWarning;
+        }
+
+        String skipReason() {
+            return skipReason;
+        }
+
+        String cause() {
+            return cause;
+        }
+
+        String alwaysWarning() {
+            return alwaysWarning;
+        }
+    }
+
     static Optional<Proxy> renderProxy(RunContext runContext, ProxyConfiguration configuration)
         throws IllegalVariableEvaluationException {
         if (configuration == null) {
@@ -726,16 +780,32 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         if (host.chars().anyMatch(c -> Character.isWhitespace(c) || "/?#@\\".indexOf(c) >= 0)) {
             throw new IllegalArgumentException("proxy.address must be a host name or IP address without path or credentials");
         }
-        if (host.startsWith("[") && host.endsWith("]")) {
-            return host;
+        if (host.contains("%")) {
+            throw new IllegalArgumentException("proxy.address must not contain an IPv6 zone id (%): use an address without it");
         }
-        if (host.contains(":")) {
-            if (!host.matches("[0-9A-Fa-f:.]+(%[A-Za-z0-9._~-]+)?") || host.chars().filter(c -> c == ':').count() < 2) {
-                throw new IllegalArgumentException("proxy.address must contain only the host: set the port with proxy.port");
+        var bracketed = host.startsWith("[") && host.endsWith("]");
+        var literal = bracketed ? host.substring(1, host.length() - 1) : host;
+        if (bracketed || literal.contains(":")) {
+            if (!isIpv6Literal(literal)) {
+                throw new IllegalArgumentException(bracketed
+                    ? "proxy.address has an invalid bracketed IPv6 address"
+                    : "proxy.address must contain only the host: set the port with proxy.port");
             }
-            return "[" + host + "]";
+            return "[" + literal + "]";
         }
         return host;
+    }
+
+    // The literal charset check keeps InetAddress.getByName from ever doing a DNS lookup.
+    private static boolean isIpv6Literal(String value) {
+        if (!value.matches("[0-9A-Fa-f:.]+") || value.chars().filter(c -> c == ':').count() < 2) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(value) instanceof Inet6Address;
+        } catch (UnknownHostException e) {
+            return false;
+        }
     }
 
     static String resolveUrl(String url, String rBaseUrl) {

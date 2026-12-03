@@ -1,5 +1,6 @@
 package io.kestra.plugin.playwright;
 
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.flows.Flow;
 import io.kestra.core.models.property.Property;
@@ -9,6 +10,7 @@ import io.kestra.core.serializers.YamlParser;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
 
+import java.net.Proxy.Type;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -138,5 +140,43 @@ class CheckValidationTest {
             .serverUrl(Property.ofValue("ws://127.0.0.1:1/"))
             .actions(Property.ofValue(actions))
             .build();
+    }
+
+    @Test
+    void shouldRejectOmittedProxyTypeWithRenderedAddress() {
+        var configuration = ProxyConfiguration.builder()
+            .address(Property.ofExpression("{{ 'proxy.example.com' }}"))
+            .port(Property.ofExpression("{{ 3128 }}"))
+            .password(Property.ofExpression("{{ 's3cr3t-pass' }}"))
+            .build();
+
+        var exception = assertThrows(IllegalArgumentException.class,
+            () -> Check.renderProxy(runContextFactory.of(), configuration));
+
+        assertThat(exception.getMessage(), is(Check.DIRECT_WITH_SETTINGS));
+        assertThat(exception.getMessage(), not(containsString("s3cr3t-pass")));
+    }
+
+    @Test
+    void shouldRenderHttpProxyFromExpressions() throws Exception {
+        var configuration = ProxyConfiguration.builder()
+            .type(Property.ofValue(Type.HTTP))
+            .address(Property.ofExpression("{{ 'proxy.example.com' }}"))
+            .port(Property.ofExpression("{{ 3128 }}"))
+            .username(Property.ofExpression("{{ 'user' }}"))
+            .password(Property.ofExpression("{{ 'p@ss' }}"))
+            .build();
+
+        var proxy = Check.renderProxy(runContextFactory.of(), configuration).orElseThrow();
+
+        assertThat(proxy.server, is("http://proxy.example.com:3128"));
+        assertThat(proxy.username, is("user"));
+        assertThat(proxy.password, is("p@ss"));
+    }
+
+    @Test
+    void shouldRenderNoProxyForOmittedConfigurationOrDirectType() throws Exception {
+        assertThat(Check.renderProxy(runContextFactory.of(), null).isPresent(), is(false));
+        assertThat(Check.renderProxy(runContextFactory.of(), ProxyConfiguration.builder().build()).isPresent(), is(false));
     }
 }
