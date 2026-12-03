@@ -61,7 +61,7 @@ import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertTha
         Connects to a remote Playwright 1.63.0 server, opens one browser context, and runs an
         ordered list of browser actions and web-first assertions. A failed action stores a
         full-page screenshot and a Playwright trace in Kestra internal storage. For runs
-        containing `FILL` or `PRESS`, the trace is skipped unless `trace` is `ALWAYS`.
+        containing `FILL` or `PRESS`, or using proxy credentials, the trace is skipped unless `trace` is `ALWAYS`.
         The server and Java client must use the same Playwright version.
         """
 )
@@ -166,6 +166,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     static final String PLAYWRIGHT_VERSION = "1.63.0";
     static final Duration DEFAULT_ACTION_TIMEOUT = Duration.ofSeconds(30);
     static final Duration MAX_ACTION_TIMEOUT = Duration.ofMinutes(10);
+    static final String DIRECT_WITH_SETTINGS = "proxy.type is DIRECT (the default), so proxy.address, proxy.port and credentials would be ignored: set proxy.type to HTTP or SOCKS to enable the proxy";
     private static final Pattern URL_SCHEME = Pattern.compile("^([A-Za-z][A-Za-z0-9+.-]*):");
 
     @Schema(
@@ -187,7 +188,8 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             Optional proxy used by the browser for all its traffic. It is applied by the remote Playwright
             server, so the proxy must be reachable from that server and not from the Kestra worker; the
             WebSocket connection from the worker to `serverUrl` is never proxied, and the worker's system
-            proxy settings are not used. `type` can be `HTTP` (default), `SOCKS` or `DIRECT` (no proxy).
+            proxy settings are not used. `type` defaults to `DIRECT` (no proxy): set it to `HTTP` or `SOCKS` to enable the proxy.
+            Setting `address`, `port` or credentials while `type` is `DIRECT` is rejected.
             `address` is the host only, without scheme or port, and `port` must be between 1 and 65535.
             `username` and `password` must be set together and are supported for `HTTP` proxies only.
             Traces store the context options, so with credentials the `ON_FAILURE` trace is skipped
@@ -325,9 +327,10 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         // Playwright writes the context options, proxy credentials included, into every trace.
         var proxyCredentials = rProxy.map(rawProxy -> rawProxy.username != null).orElse(false);
         var traceReason = sensitiveInput ? "FILL or PRESS runs" : proxyCredentials ? "runs with proxy credentials" : null;
+        var traceCause = sensitiveInput ? "its actions contain FILL or PRESS" : "the proxy has credentials";
         var suppressTrace = rTrace == TraceMode.ON_FAILURE && traceReason != null;
         if (suppressTrace) {
-            runContext.logger().warn("Playwright tracing is disabled for this run because of {}; set trace to ALWAYS to opt in", traceReason);
+            runContext.logger().warn("Playwright tracing is disabled for this run because {}; set trace to ALWAYS to opt in", traceCause);
         } else if (rTrace == TraceMode.ALWAYS && sensitiveInput) {
             runContext.logger().warn("Playwright tracing is enabled with FILL or PRESS actions; the stored trace may expose entered values");
         } else if (rTrace == TraceMode.ALWAYS && proxyCredentials) {
@@ -668,7 +671,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             return Optional.empty();
         }
 
-        var rType = runContext.render(configuration.getType()).as(Type.class).orElse(Type.HTTP);
+        var rType = runContext.render(configuration.getType()).as(Type.class).orElse(Type.DIRECT);
         var rAddress = runContext.render(configuration.getAddress()).as(String.class).orElse(null);
         var rPort = runContext.render(configuration.getPort()).as(Integer.class).orElse(null);
         var rUsername = runContext.render(configuration.getUsername()).as(String.class).orElse(null);
@@ -677,15 +680,17 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         var rProxy = playwrightProxy(rType, rAddress, rPort, rUsername, rPassword);
         if (rProxy.isPresent()) {
             runContext.logger().debug("Using {} proxy {}:{} for browser traffic", rType, rAddress, rPort);
-        } else if (rAddress != null || rPort != null) {
-            runContext.logger().debug("Proxy type is DIRECT: ignoring proxy address and port");
         }
         return rProxy;
     }
 
     // Messages name the property only: credentials must never reach logs or errors.
     static Optional<Proxy> playwrightProxy(Type type, String address, Integer port, String username, String password) {
-        if (type == Type.DIRECT) {
+        if (type == null || type == Type.DIRECT) {
+            // ProxyConfiguration defaults type to DIRECT, so an omitted type would silently disable a configured proxy.
+            if (address != null || port != null || (username != null && !username.isEmpty()) || (password != null && !password.isEmpty())) {
+                throw new IllegalArgumentException(DIRECT_WITH_SETTINGS);
+            }
             return Optional.empty();
         }
 

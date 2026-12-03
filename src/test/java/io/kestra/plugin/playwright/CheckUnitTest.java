@@ -188,7 +188,7 @@ class CheckUnitTest {
 
     @Test
     void shouldMapHttpProxyWithAndWithoutCredentials() {
-        var anonymous = Check.playwrightProxy(null, "proxy.example.com", 3128, null, null).orElseThrow();
+        var anonymous = Check.playwrightProxy(Type.HTTP, "proxy.example.com", 3128, null, null).orElseThrow();
         assertThat(anonymous.server, is("http://proxy.example.com:3128"));
         assertThat(anonymous.username, nullValue());
         assertThat(anonymous.password, nullValue());
@@ -206,9 +206,35 @@ class CheckUnitTest {
     }
 
     @Test
-    void shouldIgnoreDirectProxy() {
-        assertThat(Check.playwrightProxy(Type.DIRECT, "proxy.example.com", 3128, null, null).isPresent(), is(false));
+    void shouldReturnNoProxyForDirectWithoutSettings() {
         assertThat(Check.playwrightProxy(Type.DIRECT, null, null, null, null).isPresent(), is(false));
+    }
+
+    @Test
+    void shouldRejectDirectProxyWithSettings() {
+        var calls = List.<Runnable>of(
+            () -> Check.playwrightProxy(Type.DIRECT, "proxy.example.com", 3128, null, null),
+            () -> Check.playwrightProxy(Type.DIRECT, null, null, "user", "s3cr3t-pass"),
+            () -> Check.playwrightProxy(Type.DIRECT, null, null, null, "s3cr3t-pass")
+        );
+
+        for (var call : calls) {
+            var exception = assertThrows(IllegalArgumentException.class, call::run);
+            assertThat(exception.getMessage(), is(Check.DIRECT_WITH_SETTINGS));
+            assertThat(exception.getMessage(), not(containsString("s3cr3t-pass")));
+        }
+    }
+
+    @Test
+    void shouldDefaultOmittedProxyTypeToDirectAndRejectItWithAnAddress() {
+        var configuration = ProxyConfiguration.builder()
+            .address(Property.ofValue("proxy.example.com"))
+            .port(Property.ofValue(3128))
+            .build();
+
+        assertThat(configuration.getType().toString(), containsString("DIRECT"));
+        assertThrows(IllegalArgumentException.class,
+            () -> Check.playwrightProxy(Type.DIRECT, "proxy.example.com", 3128, null, null));
     }
 
     @Test

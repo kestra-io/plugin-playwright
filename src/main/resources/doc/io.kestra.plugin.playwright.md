@@ -49,7 +49,7 @@ With `regex: true`, patterns are validated with Java `Pattern` and evaluated by 
 
 ## Proxy
 
-Set `proxy` to route browser traffic through a proxy. `type` is `HTTP` (default), `SOCKS`, or `DIRECT` (no proxy); `address` is the host only (no scheme or port), and `port` is required (1 to 65535). `username` and `password` must be set together and work with `HTTP` proxies only.
+Set `proxy` to route browser traffic through a proxy. `type` defaults to `DIRECT` (no proxy), so set it to `HTTP` or `SOCKS` to enable the proxy, and `address`, `port` or credentials with `DIRECT` are rejected; `address` is the host only (no scheme or port), and `port` is required (1 to 65535). `username` and `password` must be set together and work with `HTTP` proxies only.
 
 The remote Playwright server applies the proxy, so it must be reachable from that server and not necessarily from the Kestra worker. The WebSocket connection from the worker to `serverUrl` is not proxied, and the worker's system proxy settings are not used. Store credentials in Kestra secrets. Playwright records the context options, including proxy credentials, in traces: with credentials, the `ON_FAILURE` trace is skipped like for `FILL` or `PRESS` (the task logs a warning), and `trace: ALWAYS` stores a trace that exposes the proxy username and password, so limit access to it.
 
