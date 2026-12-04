@@ -742,16 +742,16 @@ public class Check extends Task implements RunnableTask<Check.Output> {
 
     // Messages name the property only: credentials must never reach logs or errors.
     static Optional<Proxy> playwrightProxy(Type type, String address, Integer port, String username, String password) {
+        var hasUsername = username != null && !username.isEmpty();
+        var hasPassword = password != null && !password.isEmpty();
         if (type == null || type == Type.DIRECT) {
             // ProxyConfiguration defaults type to DIRECT, so an omitted type would silently disable a configured proxy.
-            if (address != null || port != null || (username != null && !username.isEmpty()) || (password != null && !password.isEmpty())) {
+            if (address != null || port != null || hasUsername || hasPassword) {
                 throw new IllegalArgumentException(DIRECT_WITH_SETTINGS);
             }
             return Optional.empty();
         }
 
-        var hasUsername = username != null && !username.isEmpty();
-        var hasPassword = password != null && !password.isEmpty();
         if (hasUsername != hasPassword) {
             throw new IllegalArgumentException("proxy.username and proxy.password must be set together");
         }
@@ -1179,8 +1179,8 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         @Schema(
             title = "Trace",
             description = """
-                Playwright trace URI when `trace` is `ALWAYS` and no `FILL` or `PRESS` action is present.
-                A warning is logged when tracing is suppressed; failure trace URIs are included in error messages.
+                Playwright trace URI when `trace` is `ALWAYS`; it may expose entered values and proxy credentials.
+                Failure trace URIs are included in error messages.
                 """
         )
         private URI trace;
