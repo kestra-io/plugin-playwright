@@ -55,6 +55,19 @@ tasks:
         fullPage: true
 ```
 
+## Proxy
+
+Set the optional `proxy` property (`type`, `address`, `port`, `username`, `password`) to send browser traffic through an HTTP or SOCKS proxy. `type` defaults to `DIRECT` (no proxy), so set it to `HTTP` or `SOCKS` to enable the proxy; `address`, `port` or credentials with `DIRECT` are rejected. The proxy is applied by the remote Playwright server, so it must be reachable from that server. The WebSocket connection from the worker to `serverUrl` is not proxied, and the worker's system proxy settings are not used. Credentials are supported for HTTP proxies only; keep them in Kestra secrets. Playwright records proxy credentials in traces, so with credentials the `ON_FAILURE` trace is skipped (like for `FILL` or `PRESS`), and `trace: ALWAYS` stores a trace that exposes them.
+
+```yaml
+proxy:
+  type: HTTP
+  address: proxy.example.com
+  port: 3128
+  username: "{{ secret('PROXY_USERNAME') }}"
+  password: "{{ secret('PROXY_PASSWORD') }}"
+```
+
 ## Build and test
 
 The integration tests build a pinned Playwright server image with Testcontainers, so Docker and npm registry access are needed for the initial image build. The server uses the installed package at container startup without downloading it again.

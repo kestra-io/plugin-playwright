@@ -2,9 +2,11 @@ package io.kestra.plugin.playwright;
 
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.TimeoutError;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.property.Property;
 import org.junit.jupiter.api.Test;
 
+import java.net.Proxy.Type;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.List;
@@ -182,5 +184,107 @@ class CheckUnitTest {
             assertThat(exception.getMessage(), containsString("ws:// or wss://"));
             assertThat(exception.getMessage(), not(containsString("secret")));
         }
+    }
+
+    @Test
+    void shouldMapHttpProxyWithAndWithoutCredentials() {
+        var anonymous = Check.playwrightProxy(Type.HTTP, "proxy.example.com", 3128, null, null).orElseThrow();
+        assertThat(anonymous.server, is("http://proxy.example.com:3128"));
+        assertThat(anonymous.username, nullValue());
+        assertThat(anonymous.password, nullValue());
+
+        var authenticated = Check.playwrightProxy(Type.HTTP, "proxy.example.com", 3128, "user", "p@ss").orElseThrow();
+        assertThat(authenticated.server, is("http://proxy.example.com:3128"));
+        assertThat(authenticated.username, is("user"));
+        assertThat(authenticated.password, is("p@ss"));
+    }
+
+    @Test
+    void shouldMapSocksProxy() {
+        var proxy = Check.playwrightProxy(Type.SOCKS, "127.0.0.1", 1080, null, null).orElseThrow();
+        assertThat(proxy.server, is("socks5://127.0.0.1:1080"));
+    }
+
+    @Test
+    void shouldReturnNoProxyForDirectWithoutSettings() {
+        assertThat(Check.playwrightProxy(Type.DIRECT, null, null, null, null).isPresent(), is(false));
+    }
+
+    @Test
+    void shouldRejectDirectProxyWithSettings() {
+        var calls = List.<Runnable>of(
+            () -> Check.playwrightProxy(Type.DIRECT, "proxy.example.com", 3128, null, null),
+            () -> Check.playwrightProxy(Type.DIRECT, null, null, "user", "s3cr3t-pass"),
+            () -> Check.playwrightProxy(Type.DIRECT, null, null, null, "s3cr3t-pass")
+        );
+
+        for (var call : calls) {
+            var exception = assertThrows(IllegalArgumentException.class, call::run);
+            assertThat(exception.getMessage(), is(Check.DIRECT_WITH_SETTINGS));
+            assertThat(exception.getMessage(), not(containsString("s3cr3t-pass")));
+        }
+    }
+
+    @Test
+    void shouldBracketIpv6ProxyAddress() {
+        assertThat(Check.playwrightProxy(Type.HTTP, "2001:db8::1", 8080, null, null).orElseThrow().server,
+            is("http://[2001:db8::1]:8080"));
+        assertThat(Check.playwrightProxy(Type.HTTP, "[2001:db8::1]", 8080, null, null).orElseThrow().server,
+            is("http://[2001:db8::1]:8080"));
+    }
+
+    @Test
+    void shouldRejectMalformedIpv6ProxyAddresses() {
+        for (var address : List.of("1.2.3.4:80:", "[]", "[1.2.3.4]", "fe80::1%eth0", "[fe80::1%eth0]", "::g")) {
+            assertThrows(IllegalArgumentException.class,
+                () -> Check.playwrightProxy(Type.HTTP, address, 8080, null, null), address);
+        }
+        var zone = assertThrows(IllegalArgumentException.class,
+            () -> Check.playwrightProxy(Type.HTTP, "fe80::1%eth0", 8080, null, null));
+        assertThat(zone.getMessage(), containsString("zone id"));
+    }
+
+    @Test
+    void shouldReportEveryTraceRiskWhenSeveralApply() {
+        assertThat(Check.traceRisks(false, false).isEmpty(), is(true));
+        assertThat(Check.skippedReason(Check.traceRisks(true, false)), is("FILL or PRESS runs"));
+        assertThat(Check.skippedReason(Check.traceRisks(false, true)), is("runs with proxy credentials"));
+        assertThat(Check.skippedReason(Check.traceRisks(true, true)),
+            is("FILL or PRESS runs and runs with proxy credentials"));
+        assertThat(Check.traceRisks(true, true).size(), is(2));
+    }
+
+    @Test
+    void shouldRejectInvalidProxyWithoutExposingCredentials() {
+        var invalid = Map.<String, Runnable>of(
+            "proxy.address", () -> Check.playwrightProxy(Type.HTTP, " ", 3128, null, null),
+            "proxy.address must be a host name or IP address without scheme", () -> Check.playwrightProxy(Type.HTTP, "http://proxy.example.com", 3128, null, null),
+            "without path or credentials", () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com/path", 3128, null, null),
+            "set the port with proxy.port", () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com:3128", 3128, null, null),
+            "proxy.port", () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com", null, null, null),
+            "proxy.port is required and must be between 1 and 65535", () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com", 0, null, null),
+            "must be set together", () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com", 3128, "user", null),
+            "only for HTTP proxies", () -> Check.playwrightProxy(Type.SOCKS, "proxy.example.com", 1080, "user", "s3cr3t-pass")
+        );
+
+        invalid.forEach((expected, call) -> {
+            var exception = assertThrows(IllegalArgumentException.class, call::run);
+            assertThat(exception.getMessage(), containsString(expected));
+            assertThat(exception.getMessage(), not(containsString("s3cr3t-pass")));
+        });
+        assertThrows(IllegalArgumentException.class,
+            () -> Check.playwrightProxy(Type.HTTP, "proxy.example.com", 65536, null, null));
+    }
+
+    @Test
+    void shouldNotExposeProxyPasswordInToString() {
+        var task = Check.builder()
+            .proxy(ProxyConfiguration.builder()
+                .address(Property.ofValue("proxy.example.com"))
+                .password(Property.ofValue("s3cr3t-pass"))
+                .build())
+            .build();
+
+        assertThat(task.toString(), not(containsString("s3cr3t-pass")));
     }
 }

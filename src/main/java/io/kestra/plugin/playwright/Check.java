@@ -10,7 +10,10 @@ import com.microsoft.playwright.TimeoutError;
 import com.microsoft.playwright.Tracing;
 import com.microsoft.playwright.assertions.LocatorAssertions;
 import com.microsoft.playwright.assertions.PageAssertions;
+import com.microsoft.playwright.options.Proxy;
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.exceptions.KilledException;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.annotations.Example;
 import io.kestra.core.models.annotations.Plugin;
 import io.kestra.core.models.annotations.PluginProperty;
@@ -31,17 +34,23 @@ import lombok.ToString;
 import lombok.experimental.SuperBuilder;
 import org.slf4j.Logger;
 
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.Proxy.Type;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertThat;
 
@@ -56,7 +65,7 @@ import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertTha
         Connects to a remote Playwright 1.63.0 server, opens one browser context, and runs an
         ordered list of browser actions and web-first assertions. A failed action stores a
         full-page screenshot and a Playwright trace in Kestra internal storage. For runs
-        containing `FILL` or `PRESS`, the trace is skipped unless `trace` is `ALWAYS`.
+        containing `FILL` or `PRESS`, or using proxy credentials, the trace is skipped unless `trace` is `ALWAYS`.
         The server and Java client must use the same Playwright version.
         """
 )
@@ -130,6 +139,30 @@ import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertTha
                       - action: ASSERT_VISIBLE
                         selector: "a.checkout"
                 """
+        ),
+        @Example(
+            title = "Run a check through an authenticated HTTP proxy",
+            full = true,
+            code = """
+                id: proxied_check
+                namespace: company.team
+
+                tasks:
+                  - id: check
+                    type: io.kestra.plugin.playwright.Check
+                    serverUrl: "{{ secret('PLAYWRIGHT_SERVER_URL') }}"
+                    proxy:
+                      type: HTTP
+                      address: proxy.example.com
+                      port: 3128
+                      username: "{{ secret('PROXY_USERNAME') }}"
+                      password: "{{ secret('PROXY_PASSWORD') }}"
+                    actions:
+                      - action: NAVIGATE
+                        url: https://example.com
+                      - action: ASSERT_TITLE
+                        title: Example Domain
+                """
         )
     }
 )
@@ -137,6 +170,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     static final String PLAYWRIGHT_VERSION = "1.63.0";
     static final Duration DEFAULT_ACTION_TIMEOUT = Duration.ofSeconds(30);
     static final Duration MAX_ACTION_TIMEOUT = Duration.ofMinutes(10);
+    static final String DIRECT_WITH_SETTINGS = "proxy.type is DIRECT (the default), so proxy.address, proxy.port and credentials would be ignored: set proxy.type to HTTP or SOCKS to enable the proxy";
     private static final Pattern URL_SCHEME = Pattern.compile("^([A-Za-z][A-Za-z0-9+.-]*):");
 
     @Schema(
@@ -151,6 +185,25 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     @PluginProperty(group = "connection", secret = true)
     @ToString.Exclude
     private Property<String> serverUrl;
+
+    @Schema(
+        title = "Proxy",
+        description = """
+            Optional proxy used by the browser for all its traffic. It is applied by the remote Playwright
+            server, so the proxy must be reachable from that server and not from the Kestra worker; the
+            WebSocket connection from the worker to `serverUrl` is never proxied, and the worker's system
+            proxy settings are not used. `type` defaults to `DIRECT` (no proxy): set it to `HTTP` or `SOCKS` to enable the proxy.
+            Setting `address`, `port` or credentials while `type` is `DIRECT` is rejected.
+            `address` is the host only, without scheme or port, and `port` must be between 1 and 65535.
+            `username` and `password` must be set together and are supported for `HTTP` proxies only.
+            Traces store the context options, so with credentials the `ON_FAILURE` trace is skipped
+            (like for `FILL` or `PRESS`) and an `ALWAYS` trace exposes the proxy username and password.
+            Keep credentials in secrets and limit access to stored traces.
+            """
+    )
+    @PluginProperty(group = "connection")
+    @ToString.Exclude
+    private ProxyConfiguration proxy;
 
     @Schema(title = "Browser", description = "Browser engine used for the check. Defaults to `CHROMIUM`.")
     @NotNull
@@ -223,8 +276,10 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             snapshots, screenshots, and page content, so they may expose credentials and personal
             data. Use `OFF` for sensitive pages and limit access to stored traces.
             For runs containing `FILL` or `PRESS`, `ON_FAILURE` is skipped with a warning because
-            traces can expose entered values. Set `ALWAYS` to opt in explicitly for those runs; the
-            trace is then stored on success and on failure.
+            traces can expose entered values. The same applies when the `proxy` has credentials,
+            because the trace stores the proxy username and password. Set `ALWAYS` to opt in
+            explicitly for those runs; the trace is then stored on success and on failure, and
+            exposes the entered values or the proxy username and password.
             """
     )
     @NotNull
@@ -257,6 +312,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     public Output run(RunContext runContext) throws Exception {
         var rServerUrl = validateServerUrl(required(runContext.render(serverUrl).as(String.class).orElse(null), "serverUrl"));
         var rBrowser = runContext.render(browser).as(Browser.class).orElse(Browser.CHROMIUM);
+        var rProxy = renderProxy(runContext, proxy);
         var rActions = runContext.render(actions).asList(Action.class);
         var rBaseUrl = runContext.render(baseUrl).as(String.class).orElse(null);
         var rTimeout = runContext.render(actionTimeout).as(Duration.class).orElse(DEFAULT_ACTION_TIMEOUT);
@@ -274,11 +330,17 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         checkKilled();
         checkStopped();
         validateActions(rActions, rBaseUrl);
-        var suppressTrace = rTrace == TraceMode.ON_FAILURE && sensitiveInput;
+        // Playwright writes the context options, proxy credentials included, into every trace.
+        var proxyCredentials = rProxy.map(rawProxy -> rawProxy.username != null).orElse(false);
+        var traceRisks = traceRisks(sensitiveInput, proxyCredentials);
+        var suppressTrace = rTrace == TraceMode.ON_FAILURE && !traceRisks.isEmpty();
         if (suppressTrace) {
-            runContext.logger().warn("Playwright tracing is disabled for this run because its actions contain FILL or PRESS; set trace to ALWAYS to opt in");
-        } else if (rTrace == TraceMode.ALWAYS && sensitiveInput) {
-            runContext.logger().warn("Playwright tracing is enabled with FILL or PRESS actions; the stored trace may expose entered values");
+            runContext.logger().warn(
+                "Playwright tracing is disabled for this run because {}; set trace to ALWAYS to opt in",
+                traceRisks.stream().map(TraceRisk::cause).collect(Collectors.joining(" and "))
+            );
+        } else if (rTrace == TraceMode.ALWAYS) {
+            traceRisks.forEach(risk -> runContext.logger().warn(risk.alwaysWarning()));
         }
 
         var screenshots = new LinkedHashMap<String, URI>();
@@ -310,7 +372,9 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             checkKilled();
             checkStopped();
 
-            var context = resources.browser.newContext();
+            var contextOptions = new com.microsoft.playwright.Browser.NewContextOptions();
+            rProxy.ifPresent(contextOptions::setProxy);
+            var context = resources.browser.newContext(contextOptions);
             if (rTrace != TraceMode.OFF && !suppressTrace) {
                 traceRecorder = new TraceRecorder(context);
                 traceRecorder.start();
@@ -335,7 +399,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
                     var artifacts = captureFailureArtifacts(page, traceRecorder, runContext, index, rFailureScreenshot);
                     checkKilled();
                     checkStopped();
-                    throw actionFailure(index, action, page, e, artifacts, rIncludeActualValue, suppressTrace);
+                    throw actionFailure(index, action, page, e, artifacts, rIncludeActualValue, suppressTrace ? skippedReason(traceRisks) : null);
                 }
             }
 
@@ -536,7 +600,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         Throwable cause,
         FailureArtifacts artifacts,
         boolean includeActual,
-        boolean traceSuppressed
+        String traceSuppressedReason
     ) {
         var actionName = action.action == null ? "UNKNOWN" : action.action.name();
         var id = action.id == null || action.id.isBlank() ? "" : " (id '" + action.id + "')";
@@ -546,7 +610,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         var screenshot = artifacts.screenshot() == null ? "unavailable" : artifacts.screenshot().toString();
         var failureTrace = artifacts.trace() != null
             ? artifacts.trace().toString()
-            : traceSuppressed ? "unavailable (skipped for FILL or PRESS runs; set trace to ALWAYS to opt in)" : "unavailable";
+            : traceSuppressedReason != null ? "unavailable (skipped for " + traceSuppressedReason + "; set trace to ALWAYS to opt in)" : "unavailable";
 
         var message = "Action " + index + id + " [" + actionName + "] failed" + selector
                 + "; expected: " + expected
@@ -604,6 +668,143 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             };
         } catch (Exception e) {
             return cause.getClass().getSimpleName();
+        }
+    }
+
+    static List<TraceRisk> traceRisks(boolean sensitiveInput, boolean proxyCredentials) {
+        var risks = new ArrayList<TraceRisk>();
+        if (sensitiveInput) {
+            risks.add(TraceRisk.ENTERED_VALUES);
+        }
+        if (proxyCredentials) {
+            risks.add(TraceRisk.PROXY_CREDENTIALS);
+        }
+        return List.copyOf(risks);
+    }
+
+    static String skippedReason(List<TraceRisk> risks) {
+        return risks.stream().map(TraceRisk::skipReason).collect(Collectors.joining(" and "));
+    }
+
+    enum TraceRisk {
+        ENTERED_VALUES(
+            "FILL or PRESS runs",
+            "its actions contain FILL or PRESS",
+            "Playwright tracing is enabled with FILL or PRESS actions; the stored trace may expose entered values"
+        ),
+        PROXY_CREDENTIALS(
+            "runs with proxy credentials",
+            "the proxy has credentials",
+            "Playwright tracing is enabled with proxy credentials; the stored trace exposes the proxy username and password"
+        );
+
+        private final String skipReason;
+        private final String cause;
+        private final String alwaysWarning;
+
+        TraceRisk(String skipReason, String cause, String alwaysWarning) {
+            this.skipReason = skipReason;
+            this.cause = cause;
+            this.alwaysWarning = alwaysWarning;
+        }
+
+        String skipReason() {
+            return skipReason;
+        }
+
+        String cause() {
+            return cause;
+        }
+
+        String alwaysWarning() {
+            return alwaysWarning;
+        }
+    }
+
+    static Optional<Proxy> renderProxy(RunContext runContext, ProxyConfiguration configuration)
+        throws IllegalVariableEvaluationException {
+        if (configuration == null) {
+            return Optional.empty();
+        }
+
+        var rType = runContext.render(configuration.getType()).as(Type.class).orElse(Type.DIRECT);
+        var rAddress = runContext.render(configuration.getAddress()).as(String.class).orElse(null);
+        var rPort = runContext.render(configuration.getPort()).as(Integer.class).orElse(null);
+        var rUsername = runContext.render(configuration.getUsername()).as(String.class).orElse(null);
+        var rPassword = runContext.render(configuration.getPassword()).as(String.class).orElse(null);
+
+        var rProxy = playwrightProxy(rType, rAddress, rPort, rUsername, rPassword);
+        if (rProxy.isPresent()) {
+            runContext.logger().debug("Using {} proxy {}:{} for browser traffic", rType, rAddress, rPort);
+        }
+        return rProxy;
+    }
+
+    // Messages name the property only: credentials must never reach logs or errors.
+    static Optional<Proxy> playwrightProxy(Type type, String address, Integer port, String username, String password) {
+        var hasUsername = username != null && !username.isEmpty();
+        var hasPassword = password != null && !password.isEmpty();
+        if (type == null || type == Type.DIRECT) {
+            // ProxyConfiguration defaults type to DIRECT, so an omitted type would silently disable a configured proxy.
+            if (address != null || port != null || hasUsername || hasPassword) {
+                throw new IllegalArgumentException(DIRECT_WITH_SETTINGS);
+            }
+            return Optional.empty();
+        }
+
+        if (hasUsername != hasPassword) {
+            throw new IllegalArgumentException("proxy.username and proxy.password must be set together");
+        }
+        if (type == Type.SOCKS && hasUsername) {
+            throw new IllegalArgumentException("Playwright supports proxy credentials only for HTTP proxies: remove proxy.username and proxy.password or use type HTTP");
+        }
+
+        var host = proxyHost(required(address, "proxy.address"));
+        if (port == null || port < 1 || port > 65535) {
+            throw new IllegalArgumentException("proxy.port is required and must be between 1 and 65535");
+        }
+
+        var scheme = type == Type.SOCKS ? "socks5" : "http";
+        var proxy = new Proxy(scheme + "://" + host + ":" + port);
+        if (hasUsername) {
+            proxy.setUsername(username).setPassword(password);
+        }
+        return Optional.of(proxy);
+    }
+
+    private static String proxyHost(String address) {
+        var host = address.strip();
+        if (host.contains("://")) {
+            throw new IllegalArgumentException("proxy.address must be a host name or IP address without scheme: set the protocol with proxy.type");
+        }
+        if (host.chars().anyMatch(c -> Character.isWhitespace(c) || "/?#@\\".indexOf(c) >= 0)) {
+            throw new IllegalArgumentException("proxy.address must be a host name or IP address without path or credentials");
+        }
+        if (host.contains("%")) {
+            throw new IllegalArgumentException("proxy.address must not contain an IPv6 zone id (%): use an address without it");
+        }
+        var bracketed = host.startsWith("[") && host.endsWith("]");
+        var literal = bracketed ? host.substring(1, host.length() - 1) : host;
+        if (bracketed || literal.contains(":")) {
+            if (!isIpv6Literal(literal)) {
+                throw new IllegalArgumentException(bracketed
+                    ? "proxy.address has an invalid bracketed IPv6 address"
+                    : "proxy.address must contain only the host: set the port with proxy.port");
+            }
+            return "[" + literal + "]";
+        }
+        return host;
+    }
+
+    // The literal charset check keeps InetAddress.getByName from ever doing a DNS lookup.
+    private static boolean isIpv6Literal(String value) {
+        if (!value.matches("[0-9A-Fa-f:.]+") || value.chars().filter(c -> c == ':').count() < 2) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(value) instanceof Inet6Address;
+        } catch (UnknownHostException e) {
+            return false;
         }
     }
 
@@ -978,8 +1179,8 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         @Schema(
             title = "Trace",
             description = """
-                Playwright trace URI when `trace` is `ALWAYS` and no `FILL` or `PRESS` action is present.
-                A warning is logged when tracing is suppressed; failure trace URIs are included in error messages.
+                Playwright trace URI when `trace` is `ALWAYS`; it may expose entered values and proxy credentials.
+                Failure trace URIs are included in error messages.
                 """
         )
         private URI trace;
