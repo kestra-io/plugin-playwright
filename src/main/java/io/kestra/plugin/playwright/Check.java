@@ -40,6 +40,7 @@ import java.net.Proxy.Type;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -47,6 +48,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -67,6 +69,7 @@ import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertTha
         full-page screenshot and a Playwright trace in Kestra internal storage. For runs
         containing `FILL` or `PRESS`, or using proxy credentials, the trace is skipped unless `trace` is `ALWAYS`.
         The server and Java client must use the same Playwright version.
+        The first run on a worker downloads Node.js from nodejs.org, unless `PLAYWRIGHT_NODEJS_PATH` is set on it.
         """
 )
 @Plugin(
@@ -306,7 +309,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     @Getter(AccessLevel.NONE)
     @EqualsAndHashCode.Exclude
     @ToString.Exclude
-    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
 
     @Override
     public Output run(RunContext runContext) throws Exception {
@@ -348,7 +351,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         TraceRecorder traceRecorder = null;
 
         try {
-            var resources = new SessionResources(createPlaywright(runContext.logger()), runContext.logger());
+            var resources = new SessionResources(createPlaywright(runContext.logger(), NodeRuntime.system()), runContext.logger());
             activeSession.set(resources);
             checkKilled();
             checkStopped();
@@ -420,7 +423,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             checkStopped();
             throw e;
         } finally {
-            if (traceRecorder != null && !killed.get() && !stopped.get()) {
+            if (traceRecorder != null && !killed.get() && !stopped.isDone()) {
                 traceRecorder.discard(runContext.logger());
             }
             closeActiveSession();
@@ -465,15 +468,28 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         }
     }
 
-    private Playwright createPlaywright(Logger logger) {
+    Playwright createPlaywright(Logger logger, NodeRuntime runtime) {
+        Path node;
         try {
-            return Playwright.create(new Playwright.CreateOptions().setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+            // Kill and timeout interrupt this thread, worker shutdown only calls stop().
+            node = runtime.resolve(logger, stopped);
+        } catch (IllegalStateException e) {
+            checkKilled();
+            checkStopped();
+            throw e;
+        }
+        try {
+            return Playwright.create(new Playwright.CreateOptions().setEnv(Map.of(
+                "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1",
+                NodeRuntime.NODEJS_PATH_ENV, node.toString()
+            )));
         } catch (RuntimeException e) {
             checkKilled();
             checkStopped();
             logger.debug("Playwright driver startup failed: {}", shortMessage(e));
             throw new IllegalStateException(
-                "Could not start the Playwright driver. This plugin requires a Linux x64 or ARM64 worker."
+                "Could not start the Playwright driver. Check that " + node + " is a Node.js v" + NodeRuntime.NODE_VERSION
+                    + " binary that runs on this worker, or set " + NodeRuntime.NODEJS_PATH_ENV + " to one."
             );
         }
     }
@@ -998,7 +1014,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     }
 
     private void checkStopped() {
-        if (stopped.get()) {
+        if (stopped.isDone()) {
             throw new IllegalStateException("Playwright check stopped during worker shutdown");
         }
     }
@@ -1012,7 +1028,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
 
     @Override
     public void stop() {
-        stopped.set(true);
+        stopped.complete(null);
         closeActiveSessionAsync();
     }
 

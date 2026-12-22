@@ -4,7 +4,13 @@ Use the Playwright plugin for browser checks that should fail a Kestra task when
 
 ## Authentication
 
-The plugin connects to a remote Playwright server over WebSocket. It starts a local Playwright Node driver for each run, but does not launch or download browsers on the Kestra worker. The shaded JAR includes Linux x64 and ARM64 drivers only, so this build requires a Linux worker.
+The plugin connects to a remote Playwright server over WebSocket. It starts a local Playwright Node driver for each run, but does not launch or download browsers on the Kestra worker.
+
+Node.js, which runs the Playwright driver, is not part of the plugin. The first run on a Linux x64 or ARM64 worker downloads Node.js `v24.21.0` (about 60 MB) over HTTPS from `nodejs.org`, checks its SHA-256, and caches it under `kestra-playwright-<user>/`, where `<user>` is the OS user of the worker. The cache is in the directory set by the `playwright.driver.tmpdir` system property, or in the Java temp directory otherwise; that directory must allow executing files. Runs on the same worker share one download, which continues when a run times out or is killed, so a retry can use it. Without a persistent temp directory, every new worker instance downloads Node.js again.
+
+The download uses the JVM proxy properties (`https.proxyHost`, `https.proxyPort`). It does not read `HTTPS_PROXY` and does not support proxies that require authentication.
+
+For offline workers, such proxies, or to skip the download, set the `PLAYWRIGHT_NODEJS_PATH` environment variable on the worker to a local Node.js `v24.21.0` binary. Nothing is downloaded either when the Playwright settings already provide Node.js: the `playwright.nodejs.path` system property, or a preinstalled driver set with the `playwright.cli.dir` system property or the `PLAYWRIGHT_DRIVER_DIR` environment variable.
 
 Playwright requires the server and Java client versions to match exactly. This plugin uses Playwright `1.63.0`. Start the matching server with:
 
@@ -18,7 +24,7 @@ Set `serverUrl` to the resulting endpoint, such as `ws://playwright:3000/`, or u
 
 Use the worker's network egress policy to allow only trusted Playwright endpoints. Scheme validation does not restrict the destination host. Starting a local Node driver for every task run adds startup time.
 
-When upgrading Playwright, update the Java dependency, Docker image tag, `npx` package version, examples, and documentation together.
+When upgrading Playwright, update the Java dependency, Docker image tag, `npx` package version, examples, documentation, and the Node.js version and hashes in `NodeRuntime` together.
 
 ## Tasks
 
