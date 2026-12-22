@@ -31,7 +31,9 @@ The WebSocket endpoint is `ws://localhost:3000/`; use `wss://` when the server i
 
 Allow only trusted Playwright endpoints through the worker's network egress policy. The plugin validates the WebSocket scheme and does not restrict the destination host.
 
-The worker starts a local Playwright Node driver for each run, which adds startup time; browsers run on the remote server. The shaded JAR includes Linux x64 and ARM64 drivers only, so this build requires a Linux worker. Browser downloads are disabled on the worker.
+The worker starts a local Playwright Node driver for each run, which adds startup time; browsers run on the remote server. Browser downloads are disabled on the worker.
+
+Node.js, which runs the Playwright driver, is not part of the plugin. The first run on a Linux x64 or ARM64 worker downloads Node.js `v24.21.0` (about 60 MB) over HTTPS from `nodejs.org`, checks its SHA-256, and caches it under `kestra-playwright/` in the Java temp directory, which must allow executing files. For offline workers, or to skip the download, set the `PLAYWRIGHT_NODEJS_PATH` environment variable on the worker to a local Node.js `v24.21.0` binary.
 
 ## Example
 

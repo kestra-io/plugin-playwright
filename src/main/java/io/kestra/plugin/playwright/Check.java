@@ -67,6 +67,7 @@ import static com.microsoft.playwright.assertions.PlaywrightAssertions.assertTha
         full-page screenshot and a Playwright trace in Kestra internal storage. For runs
         containing `FILL` or `PRESS`, or using proxy credentials, the trace is skipped unless `trace` is `ALWAYS`.
         The server and Java client must use the same Playwright version.
+        The first run on a worker downloads Node.js from nodejs.org, unless `PLAYWRIGHT_NODEJS_PATH` is set on it.
         """
 )
 @Plugin(
@@ -466,14 +467,19 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     }
 
     private Playwright createPlaywright(Logger logger) {
+        var node = NodeRuntime.system().resolve(logger);
         try {
-            return Playwright.create(new Playwright.CreateOptions().setEnv(Map.of("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1")));
+            return Playwright.create(new Playwright.CreateOptions().setEnv(Map.of(
+                "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1",
+                NodeRuntime.NODEJS_PATH_ENV, node.toString()
+            )));
         } catch (RuntimeException e) {
             checkKilled();
             checkStopped();
             logger.debug("Playwright driver startup failed: {}", shortMessage(e));
             throw new IllegalStateException(
-                "Could not start the Playwright driver. This plugin requires a Linux x64 or ARM64 worker."
+                "Could not start the Playwright driver. Check that " + node + " is a Node.js v" + NodeRuntime.NODE_VERSION
+                    + " binary that runs on this worker, or set " + NodeRuntime.NODEJS_PATH_ENV + " to one."
             );
         }
     }

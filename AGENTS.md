@@ -25,6 +25,7 @@ The worker runs the Playwright Java client. Browsers run on a remote Playwright 
 ### Key plugin class
 
 - `io.kestra.plugin.playwright.Check`
+- `io.kestra.plugin.playwright.NodeRuntime` (package-private): resolves the Node.js binary for the Playwright driver, from `PLAYWRIGHT_NODEJS_PATH` or a verified download from `nodejs.org`.
 
 ### Runtime lifecycle
 
@@ -47,10 +48,12 @@ docker run --rm -p 3000:3000 mcr.microsoft.com/playwright:v1.63.0-noble \
 ```text
 plugin-playwright/
 ├── src/main/java/io/kestra/plugin/playwright/Check.java
+├── src/main/java/io/kestra/plugin/playwright/NodeRuntime.java
 ├── src/main/resources/doc/io.kestra.plugin.playwright.md
 ├── src/test/java/io/kestra/plugin/playwright/CheckTest.java
 ├── src/test/java/io/kestra/plugin/playwright/CheckUnitTest.java
 ├── src/test/java/io/kestra/plugin/playwright/CheckValidationTest.java
+├── src/test/java/io/kestra/plugin/playwright/NodeRuntimeTest.java
 ├── build.gradle
 └── README.md
 ```
@@ -58,6 +61,7 @@ plugin-playwright/
 ## Local rules
 
 - Keep the Playwright Java dependency, server command, Docker image, task description, examples, and documentation on the same version.
+- `NodeRuntime.NODE_VERSION` is the Node.js version bundled by the pinned Playwright. A Playwright bump must also bump it and both SHA-256 values, taken from the release `SHASUMS256.txt`.
 - Use Playwright assertions for checks so assertions retain auto-waiting behavior.
 - Store failure artifacts before raising an actionable task error.
 - Base wording on implemented packages and classes.

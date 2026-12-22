@@ -62,7 +62,10 @@ dependencies {
     compileOnly group: "io.kestra", name: "script", version: kestraVersion
 
     // playwright
-    implementation "com.microsoft.playwright:playwright:$playwrightVersion"
+    implementation("com.microsoft.playwright:playwright:$playwrightVersion") {
+        // Node.js binaries for every platform: NodeRuntime downloads the one the worker needs instead.
+        exclude group: "com.microsoft.playwright", module: "driver-bundle"
+    }
 }
 
 
@@ -178,11 +181,6 @@ jar {
 shadowJar {
     archiveClassifier.set(null)
     mergeServiceFiles()
-
-    // Ship only the Linux Node drivers used by Kestra workers.
-    exclude "driver/mac/**"
-    exclude "driver/mac-arm64/**"
-    exclude "driver/win32_x64/**"
 }
 
 /**********************************************************************************************************************\
