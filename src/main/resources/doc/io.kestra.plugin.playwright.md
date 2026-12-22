@@ -4,7 +4,8 @@ Use the Playwright plugin for browser checks that should fail a Kestra task when
 
 ## Authentication
 
-The plugin connects to a remote Playwright server over WebSocket. It starts a local Playwright Node driver for each run, but does not launch or download browsers on the Kestra worker. 
+The plugin connects to a remote Playwright server over WebSocket. It starts a local Playwright Node driver for each run, but does not launch or download browsers on the Kestra worker.
+
 Node.js, which runs the Playwright driver, is not part of the plugin. The first run on a Linux x64 or ARM64 worker downloads Node.js `v24.21.0` (about 60 MB) over HTTPS from `nodejs.org`, checks its SHA-256, and caches it under `kestra-playwright/` in the Java temp directory, which must allow executing files. For offline workers, or to skip the download, set the `PLAYWRIGHT_NODEJS_PATH` environment variable on the worker to a local Node.js `v24.21.0` binary.
 
 Playwright requires the server and Java client versions to match exactly. This plugin uses Playwright `1.63.0`. Start the matching server with:
