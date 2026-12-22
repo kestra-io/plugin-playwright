@@ -1,6 +1,7 @@
 package io.kestra.plugin.playwright;
 
 import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.EOFException;
 import java.io.IOException;
@@ -11,12 +12,14 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -26,9 +29,12 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.UnaryOperator;
 import java.util.zip.GZIPInputStream;
 
 /** Finds the Node.js binary that runs the Playwright driver, downloading it on first use. */
@@ -43,19 +49,26 @@ final class NodeRuntime {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration DOWNLOAD_TIMEOUT = Duration.ofMinutes(5);
     private static final int TAR_BLOCK = 512;
+    private static final Logger LOGGER = LoggerFactory.getLogger(NodeRuntime.class);
+    // Downloads in flight in this JVM, by target binary. Entries are removed when done, successful or not.
+    private static final Map<Path, CompletableFuture<Void>> DOWNLOADS = new ConcurrentHashMap<>();
 
     private final Map<String, String> env;
+    private final UnaryOperator<String> properties;
     private final String osName;
     private final String osArch;
     private final Path tmpDir;
     private final URI distUrl;
     private final Map<String, String> sha256;
 
-    NodeRuntime(Map<String, String> env, String osName, String osArch, Path tmpDir, URI distUrl, Map<String, String> sha256) {
+    NodeRuntime(Map<String, String> env, UnaryOperator<String> properties, String osName, String osArch, URI distUrl,
+                Map<String, String> sha256) {
         this.env = env;
+        this.properties = properties;
         this.osName = osName;
         this.osArch = osArch;
-        this.tmpDir = tmpDir;
+        var driverTmpDir = properties.apply("playwright.driver.tmpdir");
+        this.tmpDir = Path.of(driverTmpDir != null ? driverTmpDir : properties.apply("java.io.tmpdir"));
         this.distUrl = distUrl;
         this.sha256 = sha256;
     }
@@ -63,43 +76,120 @@ final class NodeRuntime {
     static NodeRuntime system() {
         return new NodeRuntime(
             System.getenv(),
+            System::getProperty,
             System.getProperty("os.name"),
             System.getProperty("os.arch"),
-            Path.of(System.getProperty("java.io.tmpdir")),
             URI.create("https://nodejs.org/dist/"),
             SHA256
         );
     }
 
-    Path resolve(Logger logger) {
-        var override = env.get(NODEJS_PATH_ENV);
-        if (override != null && !override.isBlank()) {
-            return Path.of(override);
+    /**
+     * Returns the Node.js binary the driver will use. A download runs in the background and is shared by the whole
+     * JVM, so an interrupt or {@code shutdown} only ends this caller's wait, not the download.
+     */
+    Path resolve(Logger logger, CompletableFuture<Void> shutdown) {
+        var configured = configuredNode();
+        if (configured != null) {
+            return configured;
         }
 
         var arch = arch();
         var release = "node-v" + NODE_VERSION + "-linux-" + arch;
-        var root = tmpDir.resolve("kestra-playwright");
-        var binDir = root.resolve(release).resolve("bin");
-        var node = binDir.resolve("node");
+        Path node = null;
         try {
             var user = currentUser();
+            var root = tmpDir.resolve(cacheDirectoryName(user));
+            var binDir = root.resolve(release).resolve("bin");
+            node = binDir.resolve("node");
             for (var directory : new Path[]{root, binDir.getParent(), binDir}) {
                 createPrivateDirectory(directory, user);
             }
-            if (Files.isRegularFile(node) && Files.isExecutable(node)) {
+            if (isCached(node)) {
                 logger.debug("Using cached Node.js {}", node);
                 return node;
             }
-            logger.info("Downloading Node.js {} for linux {} to {}", NODE_VERSION, arch, node);
-            install(release, arch, node);
+            await(startOrJoinDownload(logger, release, arch, node), shutdown);
             return node;
         } catch (IOException e) {
-            throw failure("Could not install Node.js " + NODE_VERSION + " to " + node + " (" + e + ")", e);
+            throw installFailure(node, e);
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IllegalStateException cause) {
+                throw cause;
+            }
+            throw installFailure(node, e.getCause());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw failure("Interrupted while downloading Node.js " + NODE_VERSION, e);
+            throw failure("Interrupted while waiting for the Node.js " + NODE_VERSION + " download", e);
         }
+    }
+
+    // Same precedence as the Playwright driver, null when it needs a Node.js from us.
+    private Path configuredNode() {
+        var override = env.get(NODEJS_PATH_ENV);
+        var hasOverride = override != null && !override.isBlank();
+        var driverDir = properties.apply("playwright.cli.dir");
+        if (driverDir == null) {
+            driverDir = env.get("PLAYWRIGHT_DRIVER_DIR");
+        }
+        // A preinstalled driver ignores playwright.nodejs.path and ships its own node.
+        if (driverDir != null) {
+            return hasOverride ? Path.of(override) : Path.of(driverDir).resolve("node").toAbsolutePath();
+        }
+        var property = properties.apply("playwright.nodejs.path");
+        if (property != null) {
+            return Path.of(property);
+        }
+        return hasOverride ? Path.of(override) : null;
+    }
+
+    static String cacheDirectoryName(String user) {
+        return "kestra-playwright-" + user.replaceAll("[^A-Za-z0-9._-]", "_");
+    }
+
+    private static boolean isCached(Path node) {
+        return Files.isRegularFile(node) && Files.isExecutable(node);
+    }
+
+    private CompletableFuture<Void> startOrJoinDownload(Logger logger, String release, String arch, Path node) {
+        var created = new CompletableFuture<Void>();
+        var pending = DOWNLOADS.putIfAbsent(node, created);
+        if (pending != null) {
+            logger.info("Waiting for the Node.js {} download already in progress", NODE_VERSION);
+            return pending;
+        }
+        logger.info("Downloading Node.js {} for linux {} to {}", NODE_VERSION, arch, node);
+        // A virtual thread is a daemon: it never keeps the JVM alive.
+        Thread.startVirtualThread(() -> {
+            try {
+                // Another download may have finished since the caller looked.
+                if (!isCached(node)) {
+                    install(release, arch, node);
+                }
+                DOWNLOADS.remove(node);
+                created.complete(null);
+            } catch (Throwable e) {
+                // Removed before completing, so a waiter that retries starts a new download.
+                DOWNLOADS.remove(node);
+                // Every waiting run may be gone by now.
+                LOGGER.warn("Node.js {} download failed: {}", NODE_VERSION, e.toString());
+                created.completeExceptionally(e);
+            }
+        });
+        return created;
+    }
+
+    private static void await(CompletableFuture<Void> download, CompletableFuture<Void> shutdown)
+        throws InterruptedException, ExecutionException {
+        CompletableFuture.anyOf(download, shutdown).get();
+        if (shutdown.isDone()) {
+            throw failure("Stopped while waiting for the Node.js " + NODE_VERSION + " download", null);
+        }
+    }
+
+    private static IllegalStateException installFailure(Path node, Throwable cause) {
+        return failure("Could not install Node.js " + NODE_VERSION + " to " + (node == null ? "the temp directory" : node)
+            + " (" + cause + ")", cause);
     }
 
     private String arch() {
@@ -148,13 +238,17 @@ final class NodeRuntime {
             if (!Files.isExecutable(binary)) {
                 throw failure("Cannot execute files in " + node.getParent() + ": is the temp directory mounted noexec?", null);
             }
-            download(distUrl.resolve("v" + NODE_VERSION + "/" + release + ".tar.gz"), archive);
+            fetch(distUrl.resolve("v" + NODE_VERSION + "/" + release + ".tar.gz"), archive);
             var actual = sha256(archive);
             if (!actual.equals(sha256.get(arch))) {
                 throw failure("SHA-256 mismatch for " + release + ".tar.gz: got " + actual, null);
             }
             extract(archive, release + "/bin/node", binary);
-            // Concurrent runs each move an identical verified file, so the last rename winning is harmless.
+            // Cached binaries are not re-verified, so make sure the content is on disk before publishing it.
+            try (var channel = FileChannel.open(binary, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+            // Other worker JVMs each move an identical verified file, so the last rename winning is harmless.
             Files.move(binary, node, StandardCopyOption.ATOMIC_MOVE);
         } finally {
             Files.deleteIfExists(binary);
@@ -162,7 +256,7 @@ final class NodeRuntime {
         }
     }
 
-    private static void download(URI uri, Path target) throws IOException, InterruptedException {
+    private static void fetch(URI uri, Path target) throws IOException, InterruptedException {
         try (var client = HttpClient.newBuilder()
             .connectTimeout(CONNECT_TIMEOUT)
             .proxy(ProxySelector.getDefault())

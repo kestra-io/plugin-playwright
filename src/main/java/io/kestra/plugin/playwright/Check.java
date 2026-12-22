@@ -40,6 +40,7 @@ import java.net.Proxy.Type;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.UnknownHostException;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -47,6 +48,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -307,7 +309,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     @Getter(AccessLevel.NONE)
     @EqualsAndHashCode.Exclude
     @ToString.Exclude
-    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
 
     @Override
     public Output run(RunContext runContext) throws Exception {
@@ -349,7 +351,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         TraceRecorder traceRecorder = null;
 
         try {
-            var resources = new SessionResources(createPlaywright(runContext.logger()), runContext.logger());
+            var resources = new SessionResources(createPlaywright(runContext.logger(), NodeRuntime.system()), runContext.logger());
             activeSession.set(resources);
             checkKilled();
             checkStopped();
@@ -421,7 +423,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
             checkStopped();
             throw e;
         } finally {
-            if (traceRecorder != null && !killed.get() && !stopped.get()) {
+            if (traceRecorder != null && !killed.get() && !stopped.isDone()) {
                 traceRecorder.discard(runContext.logger());
             }
             closeActiveSession();
@@ -466,8 +468,16 @@ public class Check extends Task implements RunnableTask<Check.Output> {
         }
     }
 
-    private Playwright createPlaywright(Logger logger) {
-        var node = NodeRuntime.system().resolve(logger);
+    Playwright createPlaywright(Logger logger, NodeRuntime runtime) {
+        Path node;
+        try {
+            // Kill and timeout interrupt this thread, worker shutdown only calls stop().
+            node = runtime.resolve(logger, stopped);
+        } catch (IllegalStateException e) {
+            checkKilled();
+            checkStopped();
+            throw e;
+        }
         try {
             return Playwright.create(new Playwright.CreateOptions().setEnv(Map.of(
                 "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1",
@@ -1004,7 +1014,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
     }
 
     private void checkStopped() {
-        if (stopped.get()) {
+        if (stopped.isDone()) {
             throw new IllegalStateException("Playwright check stopped during worker shutdown");
         }
     }
@@ -1018,7 +1028,7 @@ public class Check extends Task implements RunnableTask<Check.Output> {
 
     @Override
     public void stop() {
-        stopped.set(true);
+        stopped.complete(null);
         closeActiveSessionAsync();
     }
 

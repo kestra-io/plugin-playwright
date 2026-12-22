@@ -25,7 +25,7 @@ The worker runs the Playwright Java client. Browsers run on a remote Playwright 
 ### Key plugin class
 
 - `io.kestra.plugin.playwright.Check`
-- `io.kestra.plugin.playwright.NodeRuntime` (package-private): resolves the Node.js binary for the Playwright driver, from `PLAYWRIGHT_NODEJS_PATH` or a verified download from `nodejs.org`.
+- `io.kestra.plugin.playwright.NodeRuntime` (package-private): resolves the Node.js binary for the Playwright driver, from the Playwright driver settings, `PLAYWRIGHT_NODEJS_PATH`, or a verified download from `nodejs.org` shared by all runs in the JVM.
 
 ### Runtime lifecycle
 
